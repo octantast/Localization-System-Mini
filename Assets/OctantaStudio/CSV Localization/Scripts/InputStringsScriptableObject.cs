@@ -2,13 +2,254 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Xml;
 using TMPro;
 using UnityEditor;
 using UnityEngine;
+
 namespace LocalizationSystemMini
 {
+#if UNITY_EDITOR
+    /// <summary>
+    /// Converts the first worksheet of an .xlsx file into a CSV file.
+    ///
+    /// Output rules are fixed by design and match the file origin the runtime
+    /// localization system expects: UTF-8 with BOM, ';' delimiter, '\n' row
+    /// terminator, and no double-quote wrapping.
+    ///
+    /// Parsing is stream-based (XmlReader over the raw zip entries) to keep
+    /// memory flat and avoid materialising the entire XML DOM.
+    /// </summary>
+    public static class XlsxToCsvConverter
+    {
+        /// <summary>
+        /// Converts <paramref name="xlsxPath"/> into <paramref name="csvOutputPath"/>.
+        /// </summary>
+        /// <param name="error">Populated with the failure reason when the method returns false.</param>
+        public static bool Convert(string xlsxPath, string csvOutputPath, out string error)
+        {
+            error = null;
+            try
+            {
+                using (var archive = ZipFile.OpenRead(xlsxPath))
+                {
+                    var shared = LoadSharedStrings(archive);
+                    var rows = LoadFirstSheet(archive, shared);
+
+                    var sb = new StringBuilder(rows.Count * 64);
+                    foreach (var row in rows)
+                    {
+                        if (row == null || row.Count == 0)
+                        {
+                            sb.Append('\n');
+                            continue;
+                        }
+
+                        int maxColumn = row.Keys.Max();
+                        for (int c = 0; c <= maxColumn; c++)
+                        {
+                            string value = row.TryGetValue(c, out var v) ? (v ?? string.Empty) : string.Empty;
+
+                            // Quote wrapping is disabled by design, so delimiter and newline
+                            // characters inside a cell would break the CSV structure. Replace
+                            // them here rather than introducing a quote policy.
+                            if (value.Length > 0)
+                                value = value.Replace(';', ',').Replace('\n', ' ').Replace('\r', ' ');
+
+                            sb.Append(value);
+                            if (c < maxColumn) sb.Append(';');
+                        }
+                        sb.Append('\n');
+                    }
+
+                    // UTF-8 with BOM, matching the "Unicode (UTF-8)" file origin used by
+                    // the runtime localization system.
+                    File.WriteAllText(csvOutputPath, sb.ToString(), new UTF8Encoding(true));
+                }
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        private static readonly XmlReaderSettings ReaderSettings = new XmlReaderSettings
+        {
+            IgnoreWhitespace = true,
+            IgnoreComments = true,
+            DtdProcessing = DtdProcessing.Prohibit,
+            CloseInput = true
+        };
+
+        private static List<string> LoadSharedStrings(ZipArchive archive)
+        {
+            var result = new List<string>();
+            var entry = archive.GetEntry("xl/sharedStrings.xml");
+            if (entry == null) return result;
+
+            using (var stream = entry.Open())
+            using (var reader = XmlReader.Create(stream, ReaderSettings))
+            {
+                var sb = new StringBuilder();
+                bool insideSi = false;
+
+                while (!reader.EOF)
+                {
+                    if (reader.NodeType == XmlNodeType.Element)
+                    {
+                        if (reader.LocalName == "si")
+                        {
+                            insideSi = true;
+                            sb.Length = 0;
+                            reader.Read();
+                            continue;
+                        }
+                        if (insideSi && reader.LocalName == "t")
+                        {
+                            // ReadElementContentAsString leaves the reader positioned after </t>.
+                            sb.Append(reader.ReadElementContentAsString());
+                            continue;
+                        }
+                    }
+                    else if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "si")
+                    {
+                        result.Add(sb.ToString());
+                        insideSi = false;
+                    }
+                    reader.Read();
+                }
+            }
+
+            return result;
+        }
+
+        private static List<Dictionary<int, string>> LoadFirstSheet(ZipArchive archive, List<string> shared)
+        {
+            var rows = new List<Dictionary<int, string>>();
+
+            // The first worksheet file in the archive is used. Multi-sheet workbooks
+            // are not supported by design; if needed, extend this selector.
+            var sheetEntry = archive.Entries
+                .Where(e => e.FullName.StartsWith("xl/worksheets/sheet", StringComparison.OrdinalIgnoreCase)
+                         && e.FullName.EndsWith(".xml", StringComparison.OrdinalIgnoreCase))
+                .OrderBy(e => e.FullName)
+                .FirstOrDefault();
+
+            if (sheetEntry == null) return rows;
+
+            using (var stream = sheetEntry.Open())
+            using (var reader = XmlReader.Create(stream, ReaderSettings))
+            {
+                Dictionary<int, string> currentRow = null;
+                int currentCol = -1;
+                string cellType = null;
+
+                while (!reader.EOF)
+                {
+                    if (reader.NodeType == XmlNodeType.Element)
+                    {
+                        switch (reader.LocalName)
+                        {
+                            case "row":
+                                currentRow = new Dictionary<int, string>();
+                                reader.Read();
+                                continue;
+
+                            case "c":
+                                currentCol = CellRefToColumnIndex(reader.GetAttribute("r"));
+                                cellType = reader.GetAttribute("t");
+
+                                if (reader.IsEmptyElement)
+                                {
+                                    reader.Read();
+                                    continue;
+                                }
+                                reader.Read();
+                                continue;
+
+                            case "v":
+                                if (currentRow != null && currentCol >= 0)
+                                {
+                                    string rawValue = reader.ReadElementContentAsString();
+                                    string value = null;
+
+                                    // t="s" means the value is an index into sharedStrings.
+                                    if (cellType == "s" && int.TryParse(rawValue, out int idx)
+                                        && idx >= 0 && idx < shared.Count)
+                                        value = shared[idx];
+                                    else if (cellType != "s")
+                                        value = rawValue;
+
+                                    if (!string.IsNullOrEmpty(value))
+                                        currentRow[currentCol] = value;
+
+                                    continue; // reader already positioned after </v>
+                                }
+                                break;
+
+                            case "t":
+                                // Inline string: <c t="inlineStr"><is><t>...</t></is></c>.
+                                // Multiple <t> runs may appear inside the same cell and must
+                                // be concatenated to preserve rich-text content.
+                                if (currentRow != null && currentCol >= 0 && cellType == "inlineStr")
+                                {
+                                    string text = reader.ReadElementContentAsString();
+                                    if (!string.IsNullOrEmpty(text))
+                                    {
+                                        if (currentRow.TryGetValue(currentCol, out var existing))
+                                            currentRow[currentCol] = existing + text;
+                                        else
+                                            currentRow[currentCol] = text;
+                                    }
+                                    continue;
+                                }
+                                break;
+                        }
+                    }
+                    else if (reader.NodeType == XmlNodeType.EndElement)
+                    {
+                        if (reader.LocalName == "row" && currentRow != null)
+                        {
+                            rows.Add(currentRow);
+                            currentRow = null;
+                            currentCol = -1;
+                        }
+                    }
+
+                    reader.Read();
+                }
+            }
+
+            return rows;
+        }
+
+        /// <summary>
+        /// Converts a cell reference such as "A1" or "AB42" into a zero-based column index.
+        /// </summary>
+        private static int CellRefToColumnIndex(string cellRef)
+        {
+            if (string.IsNullOrEmpty(cellRef)) return 0;
+
+            int col = 0;
+            for (int i = 0; i < cellRef.Length; i++)
+            {
+                char ch = cellRef[i];
+                if (ch >= 'A' && ch <= 'Z') col = col * 26 + (ch - 'A' + 1);
+                else if (ch >= 'a' && ch <= 'z') col = col * 26 + (ch - 'a' + 1);
+                else break;
+            }
+            return col - 1;
+        }
+    }
+#endif
+
     // All you need in this class is a few calls to #region Methods To Call Manually - Localization
     [CreateAssetMenu(fileName = "InputData", menuName = "Localization System Mini/InputData")]
     public class InputStringsScriptableObject : ScriptableObject
@@ -47,7 +288,7 @@ namespace LocalizationSystemMini
         //Play Mode itself, when launched (if autosetLanguage is enabled), will use the language the player set from the scene (or the default if the language in the Game was never changed).
         [Tooltip("Currently selected language for text display")]
         public Language _currentLanguage = Language.English; // Currently selected language     
-        [NonSerialized] [ReadOnly] public string _currentLanguageString; // Currently selected language. The system relies on it when performing translations
+        [NonSerialized][ReadOnly] public string _currentLanguageString; // Currently selected language. The system relies on it when performing translations
         [NonSerialized] private int _customLanguageColumnIndex = -1; // Store custom language column index
 
         // In the build, changes to ScriptableObject at runtime are not saved between game sessions without additional logic
@@ -311,7 +552,7 @@ namespace LocalizationSystemMini
                 Debug.LogWarning("[Localization System Mini] Key cannot be null or empty!");
                 return "";
             }
-                       
+
             // Find row index by searching in the first column
             int rowIndex = FindRowIndexByKey(key);
 
@@ -1122,7 +1363,7 @@ namespace LocalizationSystemMini
         private void ClearCellValueCache()
         {
             cellValueCache?.Clear();
-            formattedTextCache?.Clear(); 
+            formattedTextCache?.Clear();
             cachedLanguage = _currentLanguageString;
         }
 
@@ -1178,6 +1419,20 @@ namespace LocalizationSystemMini
         {
             private Language lastLanguage; // Tracks the previous language selection
 
+            // Fake fill animation tuning. The bar visibly fills from empty to full
+            // on a fixed cycle while the worker is busy, so the developer sees the
+            // fill motion rather than a static full bar.
+            private const float FillSeconds = 0.3f;             // Duration of one 0% -> 100% fill.
+            private const float HoldAfterFillSeconds = 0.1f;    // Pause at 100% before the cycle loops.
+            private const float CycleSeconds = FillSeconds + HoldAfterFillSeconds;
+            private const float CompletionHoldSeconds = 0.1f;   // Pause on the final full bar before collapsing.
+
+            // Tint of the filled portion of the progress bar.
+            private static readonly Color ProgressFillColor = new Color(0.4f, 0.7f, 0.4f);
+
+            private static string lastConvertedCsvPath;       // Path of the last CSV produced by the import section.
+            private static ConversionJob activeJob;           // Currently running background XLSX conversion, if any.
+
             // Called when the editor is enabled
             private void OnEnable()
             {
@@ -1205,6 +1460,13 @@ namespace LocalizationSystemMini
 
                 EditorGUILayout.Space();
 
+                // The import/convert tool is an authoring-time aid and is intentionally
+                // hidden while the editor is in Play Mode.
+                if (!Application.isPlaying)
+                {
+                    DrawImportSection();
+                }
+
                 DrawDefaultInspector();
 
                 EditorGUILayout.Space();
@@ -1231,6 +1493,390 @@ namespace LocalizationSystemMini
                         lastLanguage = dialogueData._currentLanguage;
                     }
                 }
+            }
+
+            /// <summary>
+            /// Renders the drag-and-drop zone, the looping fill indicator for an active
+            /// XLSX conversion, and the clickable output-path button for the last result.
+            /// </summary>
+            private void DrawImportSection()
+            {
+                EditorGUILayout.LabelField("Import & Convert (XLSX -> CSV, CSV -> CSV)", EditorStyles.boldLabel);
+
+                var dropRect = GUILayoutUtility.GetRect(0, 60, GUILayout.ExpandWidth(true));
+                GUI.Box(dropRect,
+                    "Drop .xlsx (convert) or .csv (copy) here\n(UTF-8 BOM | ';' | \\n | no quote wrap)",
+                    EditorStyles.helpBox);
+
+                HandleDropZone(dropRect);
+
+                if (activeJob != null)
+                {
+                    EditorGUILayout.Space(4);
+                    EditorGUILayout.LabelField("Converting workbook...", EditorStyles.miniLabel);
+
+                    var barRect = GUILayoutUtility.GetRect(0, 6, GUILayout.ExpandWidth(true));
+
+                    // EditorGUI.ProgressBar draws its filled portion using GUI.backgroundColor,
+                    // so the tint is applied here and restored right after to avoid leaking
+                    // into the rest of the inspector.
+                    var previousBarColor = GUI.backgroundColor;
+                    GUI.backgroundColor = ProgressFillColor;
+                    EditorGUI.ProgressBar(barRect, ComputeFakeProgress(activeJob), string.Empty);
+                    GUI.backgroundColor = previousBarColor;
+
+                    // Keep the inspector repainting while the bar is visible so it moves.
+                    Repaint();
+                }
+
+                // Output button mirrors the same UX as the rest of the inspector: clicking
+                // it pings the CSV asset in the Project window.
+                if (!string.IsNullOrEmpty(lastConvertedCsvPath))
+                {
+                    EditorGUILayout.Space(4);
+                    if (GUILayout.Button("Output: " + lastConvertedCsvPath))
+                    {
+                        PingProjectAsset(lastConvertedCsvPath);
+                    }
+                }
+
+                EditorGUILayout.Space();
+            }
+
+            /// <summary>
+            /// Selects and highlights the given project-relative asset path in the Project window.
+            /// </summary>
+            private static void PingProjectAsset(string assetPath)
+            {
+                if (string.IsNullOrEmpty(assetPath)) return;
+
+                var asset = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(assetPath);
+                if (asset == null)
+                {
+                    Debug.LogWarning($"[Localization System Mini] Could not locate asset at '{assetPath}' to ping.");
+                    return;
+                }
+
+                Selection.activeObject = asset;
+                EditorGUIUtility.PingObject(asset);
+            }
+
+            /// <summary>
+            /// Returns the current value of the fake fill bar.
+            ///
+            /// While the worker is running, the value ramps linearly from 0 to 1 over
+            /// FillSeconds, holds at 1 for HoldAfterFillSeconds, then restarts. The
+            /// result is a clearly visible "filling" motion that loops for the whole
+            /// duration of the conversion, instead of a static full bar.
+            ///
+            /// Once the completion hold begins, the value is pinned to 1 so the final
+            /// frame is a full bar.
+            /// </summary>
+            private static float ComputeFakeProgress(ConversionJob job)
+            {
+                if (job == null) return 0f;
+
+                if (job.HoldingCompletion) return 1f;
+
+                double elapsed = EditorApplication.timeSinceStartup - job.StartedAt;
+                double phase = elapsed % CycleSeconds;
+
+                if (phase >= FillSeconds) return 1f; // Holding at 100% for this cycle.
+
+                return (float)(phase / FillSeconds); // Linear fill: 0 -> 1 across the cycle.
+            }
+
+            /// <summary>
+            /// Handles drag-and-drop onto the import zone. .xlsx files are converted to CSV
+            /// on a background thread; .csv files are copied into the project as-is.
+            /// </summary>
+            private void HandleDropZone(Rect dropRect)
+            {
+                if (activeJob != null) return; // Only one XLSX conversion at a time.
+
+                var evt = Event.current;
+                if (evt == null) return;
+                if (evt.type != EventType.DragUpdated && evt.type != EventType.DragPerform) return;
+                if (!dropRect.Contains(evt.mousePosition)) return;
+
+                DragAndDrop.visualMode = DragAndDropVisualMode.Copy;
+
+                if (evt.type == EventType.DragPerform)
+                {
+                    DragAndDrop.AcceptDrag();
+
+                    foreach (var path in DragAndDrop.paths)
+                    {
+                        if (path.EndsWith(".xlsx", StringComparison.OrdinalIgnoreCase))
+                        {
+                            BeginConversion(path);
+                            break;
+                        }
+                        if (path.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                        {
+                            CopyCsvIntoProject(path);
+                            break;
+                        }
+                    }
+                }
+
+                // Note: evt.Use() is intentionally NOT called here. Unity's drag-and-drop
+                // system manages the event lifecycle itself, and consuming DragUpdated
+                // from inside an inspector causes repaint loops on some Unity versions.
+            }
+
+            /// <summary>
+            /// Resolves the output paths, asks for overwrite confirmation if needed,
+            /// and starts the background conversion worker.
+            /// </summary>
+            private void BeginConversion(string xlsxPath)
+            {
+                // The CSV lands in the same folder as this InputStringsScriptableObject asset.
+                string assetPath = AssetDatabase.GetAssetPath(target);
+                string assetFolder = string.IsNullOrEmpty(assetPath)
+                    ? "Assets"
+                    : Path.GetDirectoryName(assetPath).Replace("\\", "/");
+                if (string.IsNullOrEmpty(assetFolder)) assetFolder = "Assets";
+
+                string baseName = Path.GetFileNameWithoutExtension(xlsxPath);
+                string csvAssetPath = assetFolder + "/" + baseName + ".csv";
+
+                string projectRoot = Path.GetDirectoryName(Application.dataPath).Replace("\\", "/");
+                string csvAbsPath = projectRoot + "/" + csvAssetPath;
+
+                // If a same-named file already exists, ask the developer what to do.
+                // This must happen on the main thread, before starting the worker.
+                if (File.Exists(csvAbsPath))
+                {
+                    bool overwrite = EditorUtility.DisplayDialog(
+                        "File Already Exists",
+                        $"A file named \"{baseName}.csv\" already exists in:\n{assetFolder}\n\nOverwrite it?",
+                        "Overwrite",
+                        "Save as Copy");
+
+                    if (!overwrite)
+                    {
+                        csvAssetPath = BuildUniqueAssetPath(assetFolder, baseName);
+                        csvAbsPath = projectRoot + "/" + csvAssetPath;
+                    }
+                }
+
+                activeJob = new ConversionJob
+                {
+                    XlsxPath = xlsxPath,
+                    CsvAssetPath = csvAssetPath,
+                    CsvAbsPath = csvAbsPath,
+                    StartedAt = EditorApplication.timeSinceStartup
+                };
+
+                // The worker only fills volatile fields. It never touches the Unity API;
+                // all Unity-side work happens in PollConversionJob on the main thread.
+                activeJob.Worker = new System.Threading.Thread(() =>
+                {
+                    try
+                    {
+                        bool ok = XlsxToCsvConverter.Convert(
+                            activeJob.XlsxPath,
+                            activeJob.CsvAbsPath,
+                            out string err);
+
+                        if (ok) activeJob.State = 1;
+                        else { activeJob.Error = err; activeJob.State = 2; }
+                    }
+                    catch (Exception ex)
+                    {
+                        activeJob.Error = ex.Message;
+                        activeJob.State = 2;
+                    }
+                });
+                activeJob.Worker.IsBackground = true;
+                activeJob.Worker.Start();
+
+                EditorApplication.update -= PollConversionJob;
+                EditorApplication.update += PollConversionJob;
+            }
+
+            /// <summary>
+            /// Copies a dropped .csv file into the same folder as this InputStringsScriptableObject asset,
+            /// using the same overwrite / unique-name policy as the XLSX conversion path.
+            /// No conversion is performed; the file is imported into the project verbatim.
+            /// The operation is synchronous because CSV files are tiny compared to workbooks.
+            /// </summary>
+            private void CopyCsvIntoProject(string sourceCsvPath)
+            {
+                if (!File.Exists(sourceCsvPath))
+                {
+                    Debug.LogError($"[CSV Import] Source file not found: {sourceCsvPath}");
+                    return;
+                }
+
+                // Target folder mirrors the XLSX path: same folder as this asset.
+                string assetPath = AssetDatabase.GetAssetPath(target);
+                string assetFolder = string.IsNullOrEmpty(assetPath)
+                    ? "Assets"
+                    : Path.GetDirectoryName(assetPath).Replace("\\", "/");
+                if (string.IsNullOrEmpty(assetFolder)) assetFolder = "Assets";
+
+                string baseName = Path.GetFileNameWithoutExtension(sourceCsvPath);
+                string csvAssetPath = assetFolder + "/" + baseName + ".csv";
+
+                string projectRoot = Path.GetDirectoryName(Application.dataPath).Replace("\\", "/");
+                string csvAbsPath = projectRoot + "/" + csvAssetPath;
+
+                // Same overwrite dialog as the XLSX flow, so both paths behave identically.
+                if (File.Exists(csvAbsPath))
+                {
+                    bool overwrite = EditorUtility.DisplayDialog(
+                        "File Already Exists",
+                        $"A file named \"{baseName}.csv\" already exists in:\n{assetFolder}\n\nOverwrite it?",
+                        "Overwrite",
+                        "Save as Copy");
+
+                    if (!overwrite)
+                    {
+                        csvAssetPath = BuildUniqueAssetPath(assetFolder, baseName);
+                        csvAbsPath = projectRoot + "/" + csvAssetPath;
+                    }
+                }
+
+                try
+                {
+                    File.Copy(sourceCsvPath, csvAbsPath, overwrite: true);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogError($"[CSV Import] Failed to copy '{sourceCsvPath}' -> '{csvAbsPath}': {ex.Message}");
+                    return;
+                }
+
+                // Targeted import of the single new file, avoiding a full project rescan.
+                AssetDatabase.ImportAsset(csvAssetPath, ImportAssetOptions.ForceSynchronousImport);
+
+                lastConvertedCsvPath = csvAssetPath;
+                PingProjectAsset(csvAssetPath);
+
+                Debug.Log($"[CSV Import] Copied -> {csvAssetPath}");
+            }
+
+            /// <summary>
+            /// Main-thread poll driven by EditorApplication.update. Watches the worker's
+            /// completion flag and finalises the conversion.
+            ///
+            /// To guarantee the developer actually sees the fill animation, the final
+            /// collapse is deferred until the current fill cycle has reached its hold
+            /// point. If the worker finishes mid-fill, the fill is allowed to finish
+            /// first; only then does the completion hold start.
+            /// </summary>
+            private static void PollConversionJob()
+            {
+                var job = activeJob;
+                if (job == null)
+                {
+                    EditorApplication.update -= PollConversionJob;
+                    return;
+                }
+
+                if (job.State == 0) return; // Worker still running; the bar keeps looping.
+
+                double now = EditorApplication.timeSinceStartup;
+                double sinceStart = now - job.StartedAt;
+                double phase = sinceStart % CycleSeconds;
+
+                // Worker is done, but we are mid-fill. Let the current fill complete so
+                // the developer always sees the bar reach 100% before it collapses.
+                if (phase < FillSeconds)
+                {
+                    UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+                    return;
+                }
+
+                // Start the completion hold (bar pinned at 100%).
+                if (!job.HoldingCompletion)
+                {
+                    job.HoldingCompletion = true;
+                    job.CompletionStartedAt = now;
+                    UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+                    return;
+                }
+
+                // Let the full bar sit visible for a moment before tearing it down.
+                if (now - job.CompletionStartedAt < CompletionHoldSeconds)
+                {
+                    UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+                    return;
+                }
+
+                EditorApplication.update -= PollConversionJob;
+                activeJob = null;
+
+                if (job.State == 1)
+                {
+                    // Targeted import of the single new/changed file. AssetDatabase.Refresh()
+                    // would rescan the entire project and is the main reason a conversion
+                    // used to make the editor stutter afterwards.
+                    AssetDatabase.ImportAsset(job.CsvAssetPath, ImportAssetOptions.ForceSynchronousImport);
+
+                    lastConvertedCsvPath = job.CsvAssetPath;
+
+                    // Ping the freshly written CSV so the developer immediately sees it,
+                    // matching the behaviour of the CSV copy path.
+                    PingProjectAsset(job.CsvAssetPath);
+
+                    Debug.Log($"[XLSX Import] Conversion complete -> {job.CsvAssetPath}");
+                }
+                else
+                {
+                    Debug.LogError($"[XLSX Import] Failed: {job.Error}");
+                }
+
+                // Repaint every inspector so the loop animation is replaced by the final state.
+                UnityEditorInternal.InternalEditorUtility.RepaintAllViews();
+            }
+
+            /// <summary>
+            /// Builds a non-colliding asset path in the form "{baseName}_{yyyy-MM-dd}_{index}.csv".
+            /// The date keeps multiple imports made on different days visually distinct,
+            /// and the numeric suffix guarantees uniqueness within the same day.
+            /// </summary>
+            private string BuildUniqueAssetPath(string folder, string baseName)
+            {
+                string projectRoot = Path.GetDirectoryName(Application.dataPath).Replace("\\", "/");
+                string date = DateTime.Now.ToString("yyyy-MM-dd");
+
+                for (int index = 1; index < 10000; index++)
+                {
+                    string candidateAsset = $"{folder}/{baseName}_{date}_{index}.csv";
+                    string candidateAbs = projectRoot + "/" + candidateAsset;
+
+                    if (!File.Exists(candidateAbs))
+                        return candidateAsset;
+                }
+
+                // Defensive fallback: practically unreachable unless thousands of imports
+                // are made on the same day, but guarantees uniqueness regardless.
+                return $"{folder}/{baseName}_{date}_{DateTime.Now.Ticks}.csv";
+            }
+
+            /// <summary>
+            /// State shared between the background worker and the main-thread poll.
+            /// Cross-thread fields are volatile. Only the main thread touches Unity APIs.
+            /// </summary>
+            private class ConversionJob
+            {
+                public string XlsxPath;
+                public string CsvAssetPath;
+                public string CsvAbsPath;
+
+                public double StartedAt;               // EditorApplication.timeSinceStartup when the job began.
+                public bool HoldingCompletion;         // True once the final full bar is being shown.
+                public double CompletionStartedAt;     // When the completion hold began.
+
+                // 0 = running, 1 = success, 2 = failure. Written last by the worker,
+                // read first by the poller, so it doubles as a completion signal.
+                public volatile int State;
+                public volatile string Error;
+
+                public System.Threading.Thread Worker;
             }
 
             private void OpenLanguageFileLocation(InputStringsScriptableObject dialogueData)

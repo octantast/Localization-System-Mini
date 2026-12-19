@@ -19,3 +19,10 @@ TrueTypeFontImporter:
   userData: 
   assetBundleName: 
   assetBundleVariant: 
+AssetOrigin:
+  serializedVersion: 1
+  productId: 347544
+  packageName: Tooltip Localization System mini
+  packageVersion: 1.0.3
+  assetPath: Assets/OctantaStudio/CSV Localization/Fonts/NotoSansKorean/NotoSansKR-VariableFont_wght.ttf
+  uploadId: 1090988

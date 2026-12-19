@@ -12,6 +12,6 @@ For reference:
 Similarly, use the system for your objects. 
 For quick setup:
 
-6.Add a LocalizedTooltip to your object and assign it`s text object + a key to the table row. (If the object has a component with variables (e.g., card strength, character speed, etc.), you can add reference to the tooltips parameter list and use texts with {} placeholders).
+6. Add a LocalizedTooltip to your object and assign it`s text object + a key to the table row. (If the object has a component with variables (e.g., card strength, character speed, etc.), you can add reference to the tooltips parameter list and use texts with {} placeholders).
 
 Use this system for text cues, such as combat skill descriptions, playing card or location labels, even text in menus or under icons.
