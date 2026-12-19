@@ -1,4 +1,11 @@
 🌐 [English](README.md) | [Українська](README_UA.md)
+
+<p align="center">
+  <a href="https://u3d.as/3KfK">
+    <img alt="Get it on Unity Asset Store" src="https://img.shields.io/badge/Unity_Asset_Store-Get_Latest_Version-000000?style=for-the-badge&logo=unity&logoColor=white" />
+  </a>
+</p>
+
 # Localization System Mini для Unity
 [МОЖЛИВОСТІ](#можливості) | [ШВИДКИЙ СТАРТ](#швидкий-старт) | [ПІДКАЗКА](#localized-tooltip) | [ФОРМАТ CSV](#формат-csv) | [ШРИФТИ](#керування-шрифтами) | [API](#довідник-api) | [ДЕМО СЦЕНА](#приклад-сцени) | [ПРИМІТКИ](#примітки) | [ЛІЦЕНЗІЯ](#ліцензія) | [ПІДТРИМКА](#підтримка)
 
